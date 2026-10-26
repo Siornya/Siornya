@@ -11,6 +11,15 @@ if (!token) throw new Error("GITHUB_TOKEN is required");
 const ORG_LOGIN = "LONETRAIL-Lab";
 const COUNT_MODE = "churn" as const;
 const DATA_DIR = process.env.STATS_DATA_DIR || path.resolve("..", "Siornya-profile-data");
+// Repository names are matched case-insensitively; missing config means no exclusions.
+const blacklistFile = path.join(DATA_DIR, "blacklist-repo.json");
+let blacklist: unknown = [];
+try { blacklist = JSON.parse(fs.readFileSync(blacklistFile, "utf8")); }
+catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+if (!Array.isArray(blacklist) || !blacklist.every(repo => typeof repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(repo))) {
+  throw new Error("blacklist-repo.json must be an array of owner/repo names");
+}
+const blacklistedRepos = new Set((blacklist as string[]).map(repo => repo.toLowerCase()));
 const STAR_FILE = path.join(DATA_DIR,"star-cache.json");
 const CLONE_FILE = path.join(DATA_DIR,"clone-cache.json");
 const GH_API = "https://api.github.com";
@@ -194,10 +203,10 @@ for(let year=createdYear;year<=nowYear;year++){
   totalIssues+=c.totalIssueContributions;
 }
 
-const repoNames = new Set([...owned.map(r=>r.nameWithOwner),...orgRepos]);
+const repoNames = new Set([...owned.map(r=>r.nameWithOwner),...orgRepos].filter(repo => !blacklistedRepos.has(repo.toLowerCase())));
 const commitLangs=await getContributionStats(repoNames,login,DATA_DIR,ghRestPage,()=>rateLimited,COUNT_MODE);
 const prLangs=await getPrContributionStats(login,viewer.createdAt,DATA_DIR,ghRestPage,
-  new Set([login.toLowerCase(),ORG_LOGIN.toLowerCase()]),()=>rateLimited,COUNT_MODE);
+  new Set([login.toLowerCase(),ORG_LOGIN.toLowerCase()]),()=>rateLimited,COUNT_MODE,blacklistedRepos);
 
 if(commitLangs!==null&&prLangs!==null){
   const langs=new Map(commitLangs);

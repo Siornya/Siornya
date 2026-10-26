@@ -3,7 +3,8 @@ import path from "node:path";
 import { CONTRIB_EXCLUDE, languageOf } from "./contributions.ts";
 import type { NumberMap, RequestPage } from "./contributions.ts";
 
-type PrCache = { version: 1; lastMergedDate: string | null; add: NumberMap; del: NumberMap };
+type RepoStats = { add: NumberMap; del: NumberMap };
+type PrCache = { version: 2; lastMergedDate: string | null; repositories: Record<string, RepoStats> };
 type SearchResponse = {
   total_count: number;
   incomplete_results: boolean;
@@ -11,7 +12,7 @@ type SearchResponse = {
 };
 type PrFile = { filename: string; additions: number; deletions: number };
 
-const empty = (): PrCache => ({ version: 1, lastMergedDate: null, add: {}, del: {} });
+const empty = (): PrCache => ({ version: 2, lastMergedDate: null, repositories: {} });
 const day = (value: Date) => value.toISOString().slice(0, 10);
 const addDays = (s: string, n: number) => day(new Date(Date.parse(`${s}T00:00:00Z`) + n * 86400000));
 const goodMap = (v: unknown): v is NumberMap =>
@@ -36,15 +37,24 @@ export async function getPrContributionStats(
   skippedOwners: Set<string>,
   stopped: () => boolean,
   mode: "churn" | "additions",
+  blacklistedRepos: ReadonlySet<string> = new Set(),
 ): Promise<Map<string, number> | null> {
   const filename = path.join(dataDir, "pr-cache.json");
   let cache = empty();
   try {
-    const parsed = JSON.parse(fs.readFileSync(filename, "utf8")) as PrCache;
-    if (parsed.version !== 1 || (parsed.lastMergedDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(parsed.lastMergedDate)) || !goodMap(parsed.add) || !goodMap(parsed.del)) {
+    const parsed = JSON.parse(fs.readFileSync(filename, "utf8"));
+    if (!parsed || (parsed.lastMergedDate !== null && (typeof parsed.lastMergedDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(parsed.lastMergedDate)))) {
+      throw new Error("Invalid PR cache date");
+    }
+    if (parsed.version === 2 && parsed.repositories && typeof parsed.repositories === "object" && !Array.isArray(parsed.repositories) &&
+      Object.entries(parsed.repositories).every(([repo, raw]) => {
+        const entry = raw as RepoStats;
+        return /^[^/]+\/[^/]+$/.test(repo) && entry && goodMap(entry.add) && goodMap(entry.del);
+      })) {
+      cache = parsed;
+    } else {
       throw new Error("Invalid PR cache; refusing to reset accumulated PR statistics.");
     }
-    cache = parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -100,8 +110,9 @@ export async function getPrContributionStats(
         }
         filesUrl = page.next;
       }
-      for (const [lang, count] of Object.entries(localAdd)) cache.add[lang] = (cache.add[lang] ?? 0) + count;
-      for (const [lang, count] of Object.entries(localDel)) cache.del[lang] = (cache.del[lang] ?? 0) + count;
+      const entry = cache.repositories[repo] ??= { add: {}, del: {} };
+      for (const [lang, count] of Object.entries(localAdd)) entry.add[lang] = (entry.add[lang] ?? 0) + count;
+      for (const [lang, count] of Object.entries(localDel)) entry.del[lang] = (entry.del[lang] ?? 0) + count;
     }
   }
 
@@ -127,9 +138,13 @@ export async function getPrContributionStats(
   }
 
   const totals = new Map<string, number>();
-  for (const lang of new Set([...Object.keys(cache.add), ...Object.keys(cache.del)])) {
-    const value = (cache.add[lang] ?? 0) + (mode === "churn" ? (cache.del[lang] ?? 0) : 0);
-    if (value > 0) totals.set(lang, value);
+  for (const [repo, entry] of Object.entries(cache.repositories)) {
+    if (blacklistedRepos.has(repo.toLowerCase())) continue;
+    for (const lang of new Set([...Object.keys(entry.add), ...Object.keys(entry.del)])) {
+      if (CONTRIB_EXCLUDE.has(lang)) continue;
+      const value = (entry.add[lang] ?? 0) + (mode === "churn" ? (entry.del[lang] ?? 0) : 0);
+      if (value > 0) totals.set(lang, (totals.get(lang) ?? 0) + value);
+    }
   }
   return totals;
 }
