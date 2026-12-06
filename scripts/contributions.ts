@@ -15,6 +15,7 @@ interface CacheEntry extends CommitStats {
 type Cache = Record<string, CacheEntry>;
 type Commit = {
   sha: string;
+  parents?: Array<{ sha: string }>;
   author?: { login?: string | null } | null;
   commit?: { author?: { date?: string | null }; committer?: { date?: string | null } };
 };
@@ -64,29 +65,23 @@ function save(file: string, value: Cache) {
   fs.renameSync(tmp, file);
 }
 
-async function getAuthorCommits(repo: string, login: string, request: RequestPage): Promise<Commit[]> {
-  let url: string | null = `/repos/${repo}/commits?author=${encodeURIComponent(login)}&per_page=100`;
+function isAuthoredNonMerge(commit: Commit, login: string): boolean {
+  if (commit.author?.login?.toLowerCase() !== login.toLowerCase()) return false;
+  if (!Array.isArray(commit.parents)) throw new Error(`Missing parent metadata for ${commit.sha}`);
+  return commit.parents.length <= 1;
+}
+
+async function getAuthorCommits(repo: string, head: string, login: string, request: RequestPage): Promise<Commit[]> {
+  // Keep the history and saved checkpoint on the same snapshot.
+  let url: string | null = `/repos/${repo}/commits?sha=${head}&author=${encodeURIComponent(login)}&per_page=100`;
   const result: Commit[] = [];
   while (url) {
     const page: ApiPage<Commit[]> | null = await request<Commit[]>(url);
     if (!page) throw new Error(`Cannot list commits for ${repo}`);
-    result.push(...page.data);
+    result.push(...page.data.filter(c => isAuthoredNonMerge(c, login)));
     url = page.next;
   }
   return result;
-}
-
-// One-time migration: legacy cache only knows the last author's SHA(s), not the
-// previous default-branch HEAD. Stop at that boundary and retain existing totals.
-// Subsequent runs use Compare, so older commits merged later are not lost.
-async function fromLegacyBoundary(repo: string, login: string, entry: CacheEntry, request: RequestPage): Promise<Commit[]> {
-  const all = await getAuthorCommits(repo, login, request);
-  if (!entry.lastDate && entry.boundaryShas.length === 0) return all;
-  const boundary = new Set(entry.boundaryShas);
-  if (boundary.size === 0) throw new Error(`Legacy cache has no SHA boundary for ${repo}; manual migration required`);
-  const first = all.findIndex(c => boundary.has(c.sha));
-  if (first < 0) throw new Error(`Legacy SHA boundary unreachable for ${repo}; do not advance cache`);
-  return all.slice(0, first);
 }
 
 // Compare computes HEAD minus previous HEAD in Git ancestry, independent of
@@ -108,15 +103,14 @@ async function sinceHead(repo: string, oldHead: string, newHead: string, login: 
     url = page.next;
   }
   if (commits.length !== total) throw new Error(`Incomplete compare pagination in ${repo}: ${commits.length}/${total}`);
-  return commits.filter(c => c.author?.login?.toLowerCase() === login.toLowerCase());
+  return commits.filter(c => isAuthoredNonMerge(c, login));
 }
 
-/** Default-branch-only incremental stats, preserving legacy per-repository totals.
- * Uses lastHeadSha for accurate later merges and retains lastDate for inspection.
- */
+/** Default-branch history of authored non-merge commits, with incremental checkpoints. */
 export async function getContributionStats(repositories: Iterable<string>, login: string, dir: string,
   request: RequestPage, stopped: () => boolean, mode: "churn" | "additions"): Promise<Map<string, number> | null> {
-  const file = path.join(dir, "contrib-cache.json");
+  // Rebuild once: old totals include merge diffs and cannot be corrected in place.
+  const file = path.join(dir, "contrib-cache-v2.json");
   const cache = readCache(file);
   const allowed = [...new Set(repositories)];
   let complete = true;
@@ -132,7 +126,7 @@ export async function getContributionStats(repositories: Iterable<string>, login
         const head = headPage.data[0]!.sha;
         const commits = entry.lastHeadSha
           ? await sinceHead(repo, entry.lastHeadSha, head, login, request)
-          : await fromLegacyBoundary(repo, login, entry, request);
+          : await getAuthorCommits(repo, head, login, request);
         if (stopped()) throw new Error(`Rate limited while listing ${repo}`);
         const deltaAdd: NumberMap = {}, deltaDel: NumberMap = {};
         for (const {sha} of commits) {
