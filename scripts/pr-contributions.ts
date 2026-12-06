@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { CONTRIB_EXCLUDE, languageOf } from "./contributions.ts";
+import { CONTRIB_EXCLUDE, languageOf, repositoryId } from "./contributions.ts";
 import type { NumberMap, RequestPage } from "./contributions.ts";
 
-type RepoStats = { add: NumberMap; del: NumberMap };
-type PrCache = { version: 2; lastMergedDate: string | null; repositories: Record<string, RepoStats> };
+type RepoStats = { nameWithOwner: string; add: NumberMap; del: NumberMap };
+type PrCache = { version: 1; lastMergedDate: string | null; repositories: Record<string, RepoStats>; unresolvedByName: Record<string, unknown> };
 type SearchResponse = {
   total_count: number;
   incomplete_results: boolean;
@@ -12,7 +12,6 @@ type SearchResponse = {
 };
 type PrFile = { filename: string; additions: number; deletions: number };
 
-const empty = (): PrCache => ({ version: 2, lastMergedDate: null, repositories: {} });
 const day = (value: Date) => value.toISOString().slice(0, 10);
 const addDays = (s: string, n: number) => day(new Date(Date.parse(`${s}T00:00:00Z`) + n * 86400000));
 const goodMap = (v: unknown): v is NumberMap =>
@@ -38,26 +37,22 @@ export async function getPrContributionStats(
   stopped: () => boolean,
   mode: "churn" | "additions",
   blacklistedRepos: ReadonlySet<string> = new Set(),
+  blacklistedRepoIds: ReadonlySet<string> = new Set(),
 ): Promise<Map<string, number> | null> {
-  const filename = path.join(dataDir, "pr-cache.json");
-  let cache = empty();
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filename, "utf8"));
-    if (!parsed || (parsed.lastMergedDate !== null && (typeof parsed.lastMergedDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(parsed.lastMergedDate)))) {
-      throw new Error("Invalid PR cache date");
-    }
-    if (parsed.version === 2 && parsed.repositories && typeof parsed.repositories === "object" && !Array.isArray(parsed.repositories) &&
-      Object.entries(parsed.repositories).every(([repo, raw]) => {
-        const entry = raw as RepoStats;
-        return /^[^/]+\/[^/]+$/.test(repo) && entry && goodMap(entry.add) && goodMap(entry.del);
-      })) {
-      cache = parsed;
-    } else {
-      throw new Error("Invalid PR cache; refusing to reset accumulated PR statistics.");
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  const filename = path.join(dataDir, "pr-cache-by-id.json");
+  let cache = JSON.parse(fs.readFileSync(filename, "utf8")) as PrCache;
+  if (cache?.version !== 1 || !cache.repositories || Array.isArray(cache.repositories) ||
+      typeof cache.repositories !== "object" || !cache.unresolvedByName ||
+      Array.isArray(cache.unresolvedByName) || typeof cache.unresolvedByName !== "object" ||
+      Object.keys(cache.unresolvedByName).length ||
+      (cache.lastMergedDate !== null && (typeof cache.lastMergedDate !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(cache.lastMergedDate)))) throw new Error("Missing or unresolved ID PR cache");
+  for (const [id, entry] of Object.entries(cache.repositories)) {
+    repositoryId(id);
+    if (!entry || typeof entry.nameWithOwner !== "string" || !/^[^/]+\/[^/]+$/.test(entry.nameWithOwner) ||
+        !goodMap(entry.add) || !goodMap(entry.del)) throw new Error(`Invalid PR cache entry: ${id}`);
   }
+  const resolvedRepos = new Map<string, { id: string; name: string }>();
 
   const today = day(new Date());
   const end = addDays(today, -1); // Current partial day is deliberately postponed.
@@ -88,7 +83,18 @@ export async function getPrContributionStats(
     for (const pr of items) {
       const prefix = "https://api.github.com/repos/";
       if (!pr.repository_url.startsWith(prefix)) throw new Error("Unexpected PR repository URL");
-      const repo = pr.repository_url.slice(prefix.length);
+      const requestedRepo = pr.repository_url.slice(prefix.length);
+      if (!/^[^/]+\/[^/]+$/.test(requestedRepo)) throw new Error("Invalid PR repository path");
+      let identity = resolvedRepos.get(requestedRepo.toLowerCase());
+      if (!identity) {
+        const page = await request<{ id: number; full_name: string }>(`/repos/${requestedRepo}`);
+        if (!page || typeof page.data.full_name !== "string" || !/^[^/]+\/[^/]+$/.test(page.data.full_name)) {
+          throw new Error(`Cannot resolve PR repository ID: ${requestedRepo}`);
+        }
+        identity = { id: repositoryId(page.data.id), name: page.data.full_name };
+        resolvedRepos.set(requestedRepo.toLowerCase(), identity);
+      }
+      const repo = identity.name;
       const owner = repo.split("/")[0]!;
       if (skippedOwners.has(owner.toLowerCase())) continue;
       if (!pr.pull_request?.merged_at) throw new Error(`Search returned a PR without merged_at: ${repo}#${pr.number}`);
@@ -110,7 +116,8 @@ export async function getPrContributionStats(
         }
         filesUrl = page.next;
       }
-      const entry = cache.repositories[repo] ??= { add: {}, del: {} };
+      const entry = cache.repositories[identity.id] ??= { nameWithOwner: repo, add: {}, del: {} };
+      entry.nameWithOwner = repo;
       for (const [lang, count] of Object.entries(localAdd)) entry.add[lang] = (entry.add[lang] ?? 0) + count;
       for (const [lang, count] of Object.entries(localDel)) entry.del[lang] = (entry.del[lang] ?? 0) + count;
     }
@@ -138,8 +145,9 @@ export async function getPrContributionStats(
   }
 
   const totals = new Map<string, number>();
-  for (const [repo, entry] of Object.entries(cache.repositories)) {
-    if (blacklistedRepos.has(repo.toLowerCase())) continue;
+  for (const [id, entry] of Object.entries(cache.repositories)) {
+    const name = entry.nameWithOwner.toLowerCase();
+    if (blacklistedRepoIds.has(id) || blacklistedRepos.has(name) || skippedOwners.has(name.split('/')[0]!)) continue;
     for (const lang of new Set([...Object.keys(entry.add), ...Object.keys(entry.del)])) {
       if (CONTRIB_EXCLUDE.has(lang)) continue;
       const value = (entry.add[lang] ?? 0) + (mode === "churn" ? (entry.del[lang] ?? 0) : 0);

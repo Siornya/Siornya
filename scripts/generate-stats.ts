@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { graphql } from "@octokit/graphql";
-import { getContributionStats } from "./contributions.ts";
-import type { ApiPage, NumberMap } from "./contributions.ts";
+import { getContributionStats, repositoryId } from "./contributions.ts";
+import type { ApiPage, NumberMap, RepoIdentity } from "./contributions.ts";
 import { getPrContributionStats } from "./pr-contributions.ts";
 import { renderStats } from "./render-stats.ts";
 
@@ -25,7 +25,7 @@ const CLONE_FILE = path.join(DATA_DIR,"clone-cache.json");
 const GH_API = "https://api.github.com";
 const gql = graphql.defaults({ headers: { authorization: `token ${token}` } });
 interface PageInfo { hasNextPage: boolean; endCursor: string | null }
-interface Repo { nameWithOwner: string; isFork: boolean; stargazerCount: number; owner: {login:string} }
+interface Repo { fullDatabaseId: string | number | null; nameWithOwner: string; isFork: boolean; stargazerCount: number; owner: {login:string} }
 interface StarCache { total:number; lastCount:number }
 interface CloneCache { trackingStartedAt: string | null; total:number; lastCountedDate:string | null }
 interface CloneTraffic { clones: Array<{timestamp:string;count:number}> }
@@ -107,7 +107,7 @@ const nowYear = new Date().getUTCFullYear();
 async function getOwnedRepositories():Promise<Repo[]> {
   const query = `query($cursor:String,$privacy:RepositoryPrivacy!) {
     viewer { repositories(first:100,after:$cursor,affiliations:[OWNER],privacy:$privacy) {
-      nodes {nameWithOwner isFork stargazerCount owner {login}}
+      nodes {fullDatabaseId nameWithOwner isFork stargazerCount owner {login}}
       pageInfo {hasNextPage endCursor}
     }}
   }`;
@@ -124,19 +124,19 @@ async function getOwnedRepositories():Promise<Repo[]> {
   return [...new Map(result.map(x=>[x.nameWithOwner,x])).values()];
 }
 
-async function getOrganizationRepositories():Promise<string[]> {
+async function getOrganizationRepositories():Promise<RepoIdentity[]> {
   const q = `query($cursor:String,$login:String!) {
     organization(login:$login) { repositories(first:100,after:$cursor,isFork:false) {
-      nodes {nameWithOwner}
+      nodes {fullDatabaseId nameWithOwner}
       pageInfo {hasNextPage endCursor}
     }}
   }`;
-  const result:string[]=[];
+  const result:RepoIdentity[]=[];
   let cursor:string|null=null;
   do {
-    const r:{organization:null|{repositories:{nodes:Array<{nameWithOwner:string}|null>;pageInfo:PageInfo}}} = await gql(q,{cursor,login:ORG_LOGIN});
+    const r:{organization:null|{repositories:{nodes:Array<{fullDatabaseId: string | number | null; nameWithOwner:string}|null>;pageInfo:PageInfo}}} = await gql(q,{cursor,login:ORG_LOGIN});
     if (!r.organization) throw new Error(`Organization ${ORG_LOGIN} is not accessible`);
-    for(const node of r.organization.repositories.nodes) if(node) result.push(node.nameWithOwner);
+    for(const node of r.organization.repositories.nodes) if(node) result.push({repoId: repositoryId(node.fullDatabaseId), nameWithOwner:node.nameWithOwner});
     const p=r.organization.repositories.pageInfo;
     cursor=p.hasNextPage?p.endCursor:null;
   }while(cursor);
@@ -203,10 +203,16 @@ for(let year=createdYear;year<=nowYear;year++){
   totalIssues+=c.totalIssueContributions;
 }
 
-const repoNames = new Set([...owned.map(r=>r.nameWithOwner),...orgRepos].filter(repo => !blacklistedRepos.has(repo.toLowerCase())));
-const commitLangs=await getContributionStats(repoNames,login,DATA_DIR,ghRestPage,()=>rateLimited,COUNT_MODE);
+const blacklistedRepoIds = new Set<string>();
+for (const name of blacklistedRepos) {
+  const resolved = await ghRest<{ id: number }>(`/repos/${name}`);
+  if (resolved) blacklistedRepoIds.add(repositoryId(resolved.id));
+}
+const repos = [...owned.map(r=>({repoId:repositoryId(r.fullDatabaseId),nameWithOwner:r.nameWithOwner})),...orgRepos]
+  .filter(r => !blacklistedRepos.has(r.nameWithOwner.toLowerCase()) && !blacklistedRepoIds.has(r.repoId));
+const commitLangs=await getContributionStats(repos,login,DATA_DIR,ghRestPage,()=>rateLimited,COUNT_MODE);
 const prLangs=await getPrContributionStats(login,viewer.createdAt,DATA_DIR,ghRestPage,
-  new Set([login.toLowerCase(),ORG_LOGIN.toLowerCase()]),()=>rateLimited,COUNT_MODE,blacklistedRepos);
+  new Set([login.toLowerCase(),ORG_LOGIN.toLowerCase()]),()=>rateLimited,COUNT_MODE,blacklistedRepos,blacklistedRepoIds);
 
 if(commitLangs!==null&&prLangs!==null){
   const langs=new Map(commitLangs);

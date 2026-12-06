@@ -2,19 +2,27 @@ import fs from "node:fs";
 import path from "node:path";
 
 export type NumberMap = Record<string, number>;
+export interface RepoIdentity { repoId: string; nameWithOwner: string }
+export function repositoryId(value: unknown): string {
+  if (typeof value === "string" && /^[1-9]\d*$/.test(value)) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  throw new Error("Invalid GitHub repository ID");
+}
 export interface CommitStats { add: NumberMap; del: NumberMap }
 export interface ApiPage<T> { data: T; next: string | null }
 export type RequestPage = <T>(path: string) => Promise<ApiPage<T> | null>;
 
 interface CacheEntry extends CommitStats {
+  nameWithOwner: string;
   lastDate: string | null;
   boundaryShas: string[];
   // New: SHA of the repository's default-branch HEAD at the last completed scan.
   lastHeadSha?: string;
 }
-type Cache = Record<string, CacheEntry>;
+type Cache = { version: 1; repositories: Record<string, CacheEntry>; unresolvedByName: Record<string, unknown> };
 type Commit = {
   sha: string;
+  parents?: Array<{ sha: string }>;
   author?: { login?: string | null } | null;
   commit?: { author?: { date?: string | null }; committer?: { date?: string | null } };
 };
@@ -44,18 +52,22 @@ const validMap = (v: unknown): v is NumberMap =>
   !!v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every(n => Number.isSafeInteger(n) && (n as number) >= 0);
 const isSha = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{40}$/.test(v);
 function readCache(file: string): Cache {
-  let value: unknown;
-  try { value = JSON.parse(fs.readFileSync(file, "utf8")); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return {}; throw e; }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid contribution cache");
-  for (const [repo, raw] of Object.entries(value)) {
-    const entry = raw as CacheEntry;
-    if (!entry || (entry.lastDate !== null && typeof entry.lastDate !== "string") ||
-      !Array.isArray(entry.boundaryShas) || !entry.boundaryShas.every(isSha) ||
-      (entry.lastHeadSha !== undefined && !isSha(entry.lastHeadSha)) ||
-      !validMap(entry.add) || !validMap(entry.del)) throw new Error(`Invalid contribution cache entry: ${repo}`);
+  const value = JSON.parse(fs.readFileSync(file, "utf8")) as Cache;
+  if (value?.version !== 1 || !value.repositories || Array.isArray(value.repositories) ||
+      typeof value.repositories !== "object" || !value.unresolvedByName ||
+      Array.isArray(value.unresolvedByName) || typeof value.unresolvedByName !== "object" ||
+      Object.keys(value.unresolvedByName).length) throw new Error("Missing or unresolved ID contribution cache");
+  for (const [id, entry] of Object.entries(value.repositories)) {
+    repositoryId(id);
+    if (!entry || typeof entry.nameWithOwner !== "string" || !/^[^/]+\/[^/]+$/.test(entry.nameWithOwner) ||
+        (entry.lastDate !== null && typeof entry.lastDate !== "string") ||
+        !Array.isArray(entry.boundaryShas) || !entry.boundaryShas.every(isSha) ||
+        (entry.lastHeadSha !== undefined && !isSha(entry.lastHeadSha)) ||
+        (!entry.lastHeadSha && (entry.boundaryShas.length > 0 ||
+          [...Object.values(entry.add ?? {}), ...Object.values(entry.del ?? {})].some(n => n !== 0))) ||
+        !validMap(entry.add) || !validMap(entry.del)) throw new Error(`Invalid contribution cache entry: ${id}`);
   }
-  return value as Cache;
+  return value;
 }
 function save(file: string, value: Cache) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -64,29 +76,23 @@ function save(file: string, value: Cache) {
   fs.renameSync(tmp, file);
 }
 
-async function getAuthorCommits(repo: string, login: string, request: RequestPage): Promise<Commit[]> {
-  let url: string | null = `/repos/${repo}/commits?author=${encodeURIComponent(login)}&per_page=100`;
+function isAuthoredNonMerge(commit: Commit, login: string): boolean {
+  if (commit.author?.login?.toLowerCase() !== login.toLowerCase()) return false;
+  if (!Array.isArray(commit.parents)) throw new Error(`Missing parent metadata for ${commit.sha}`);
+  return commit.parents.length <= 1;
+}
+
+async function getAuthorCommits(repo: string, head: string, login: string, request: RequestPage): Promise<Commit[]> {
+  // Keep the history and saved checkpoint on the same snapshot.
+  let url: string | null = `/repos/${repo}/commits?sha=${head}&author=${encodeURIComponent(login)}&per_page=100`;
   const result: Commit[] = [];
   while (url) {
     const page: ApiPage<Commit[]> | null = await request<Commit[]>(url);
     if (!page) throw new Error(`Cannot list commits for ${repo}`);
-    result.push(...page.data);
+    result.push(...page.data.filter(c => isAuthoredNonMerge(c, login)));
     url = page.next;
   }
   return result;
-}
-
-// One-time migration: legacy cache only knows the last author's SHA(s), not the
-// previous default-branch HEAD. Stop at that boundary and retain existing totals.
-// Subsequent runs use Compare, so older commits merged later are not lost.
-async function fromLegacyBoundary(repo: string, login: string, entry: CacheEntry, request: RequestPage): Promise<Commit[]> {
-  const all = await getAuthorCommits(repo, login, request);
-  if (!entry.lastDate && entry.boundaryShas.length === 0) return all;
-  const boundary = new Set(entry.boundaryShas);
-  if (boundary.size === 0) throw new Error(`Legacy cache has no SHA boundary for ${repo}; manual migration required`);
-  const first = all.findIndex(c => boundary.has(c.sha));
-  if (first < 0) throw new Error(`Legacy SHA boundary unreachable for ${repo}; do not advance cache`);
-  return all.slice(0, first);
 }
 
 // Compare computes HEAD minus previous HEAD in Git ancestry, independent of
@@ -108,31 +114,31 @@ async function sinceHead(repo: string, oldHead: string, newHead: string, login: 
     url = page.next;
   }
   if (commits.length !== total) throw new Error(`Incomplete compare pagination in ${repo}: ${commits.length}/${total}`);
-  return commits.filter(c => c.author?.login?.toLowerCase() === login.toLowerCase());
+  return commits.filter(c => isAuthoredNonMerge(c, login));
 }
 
-/** Default-branch-only incremental stats, preserving legacy per-repository totals.
- * Uses lastHeadSha for accurate later merges and retains lastDate for inspection.
- */
-export async function getContributionStats(repositories: Iterable<string>, login: string, dir: string,
+/** Default-branch history of authored non-merge commits, with incremental checkpoints. */
+export async function getContributionStats(repositories: Iterable<RepoIdentity>, login: string, dir: string,
   request: RequestPage, stopped: () => boolean, mode: "churn" | "additions"): Promise<Map<string, number> | null> {
-  const file = path.join(dir, "contrib-cache.json");
+  // Existing checkpoints carry over, except repositories intentionally removed from the seed.
+  const file = path.join(dir, "contrib-cache-by-id.json");
   const cache = readCache(file);
-  const allowed = [...new Set(repositories)];
+  const allowed = new Map([...repositories].map(r => [repositoryId(r.repoId), r.nameWithOwner]));
   let complete = true;
   try {
-    for (const repo of allowed) {
+    for (const [id, repo] of allowed) {
       if (stopped()) { complete = false; break; }
-      const entry = cache[repo] ?? { lastDate: null, boundaryShas: [], add: {}, del: {} };
+      const entry = cache.repositories[id] ?? { nameWithOwner: repo, lastDate: null, boundaryShas: [], add: {}, del: {} };
+      entry.nameWithOwner = repo;
       try {
         // GET commits without sha= uses the repository's default branch.
         const headPage = await request<Commit[]>(`/repos/${repo}/commits?per_page=1`);
         if (!headPage) throw new Error(`Cannot read default-branch HEAD: ${repo}`);
-        if (headPage.data.length === 0) { cache[repo] = entry; continue; }
+        if (headPage.data.length === 0) { cache.repositories[id] = entry; continue; }
         const head = headPage.data[0]!.sha;
         const commits = entry.lastHeadSha
           ? await sinceHead(repo, entry.lastHeadSha, head, login, request)
-          : await fromLegacyBoundary(repo, login, entry, request);
+          : await getAuthorCommits(repo, head, login, request);
         if (stopped()) throw new Error(`Rate limited while listing ${repo}`);
         const deltaAdd: NumberMap = {}, deltaDel: NumberMap = {};
         for (const {sha} of commits) {
@@ -158,7 +164,7 @@ export async function getContributionStats(repositories: Iterable<string>, login
         entry.lastHeadSha = head;
         entry.lastDate = new Date().toISOString(); // informational, never used as query boundary
         entry.boundaryShas = [head]; // keep a human-readable SHA checkpoint
-        cache[repo] = entry;
+        cache.repositories[id] = entry;
       } catch (error) {
         console.warn(`Commit scan incomplete for ${repo}:`, error);
         complete = false;
@@ -167,8 +173,8 @@ export async function getContributionStats(repositories: Iterable<string>, login
   } finally { save(file, cache); }
   if (!complete) { console.warn("Commit scan incomplete; saved finished repositories, keeping SVG unchanged"); return null; }
   const result = new Map<string,number>();
-  for (const repo of allowed) {
-    const entry = cache[repo];
+  for (const id of allowed.keys()) {
+    const entry = cache.repositories[id];
     if (!entry) continue;
     for (const lang of new Set([...Object.keys(entry.add),...Object.keys(entry.del)])) {
       if (CONTRIB_EXCLUDE.has(lang)) continue;

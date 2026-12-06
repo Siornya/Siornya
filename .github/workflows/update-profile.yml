@@ -21,11 +21,15 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - name: Test contribution accounting
+        run: node --test scripts/*.test.ts
       - name: Initialize repository blacklist
         run: |
           if [ ! -f stats-data/blacklist-repo.json ]; then
             printf '[]\n' > stats-data/blacklist-repo.json
           fi
+      - name: Verify migrated caches are present
+        run: test -s stats-data/contrib-cache-by-id.json && test -s stats-data/pr-cache-by-id.json
       - name: Generate SVG
         run: npm run generate
         env:
@@ -36,7 +40,7 @@ jobs:
         run: |
           git -C stats-data config user.name "github-actions[bot]"
           git -C stats-data config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for file in contrib-cache.json pr-cache.json clone-cache.json star-cache.json blacklist-repo.json; do
+          for file in contrib-cache-by-id.json pr-cache-by-id.json clone-cache.json star-cache.json blacklist-repo.json; do
             if [ -f "stats-data/$file" ]; then git -C stats-data add "$file"; fi
           done
           if git -C stats-data diff --cached --quiet; then
